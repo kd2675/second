@@ -1,738 +1,1169 @@
-# Batch Implementation Guideline
+# Java 21 Batch Project Standard
 
-## 범위
+## Purpose
 
-이 문서는 일반적인 배치 프로젝트에서 배치를 구현할 때 사용하는 다음 5개 레이어만 다룬다.
+이 문서는 Java 21 기반 신규 배치 프로젝트를 처음 구성할 때 적용할 표준이다.
 
-- `job`
-- `step`
-- `reader`
-- `processor`
-- `writer`
+목표는 단순히 `job / step / reader / processor / writer` 폴더를 만드는 것이 아니다.
+운영 환경에서 실패해도 재시작할 수 있고, 같은 데이터를 중복 처리하지 않으며, 실행 상태와 실패 원인을 추적할 수 있는 배치 구조를 만드는 것이다.
 
-목표는 하나다.
+이 문서는 다음 범위를 다룬다.
 
-배치 프로젝트의 구조를 레이어 단위로 정리하고, 각 레이어가 자기 역할만 하도록 만들며, 그 안에서 가장 안정적이고 유지보수하기 좋은 구현 기준을 정하는 것.
-
-현재 기준 스택은 다음과 같다.
-
-- Java 17
-- Spring Boot 3.2.4
-- Spring Batch 5.x
-- Spring Data JPA
-- MySQL 8.x
+- version policy
+- batch architecture
+- package structure
+- database architecture and initial schema
+- job / step / reader / processor / writer 책임
+- job parameter and restart policy
+- transaction / retry / skip policy
+- idempotency and duplicate prevention
+- scaling policy
+- observability
+- testing standard
+- implementation templates
+- anti-patterns
 
 ---
 
-## 기본 원칙
+## Version Policy
 
-### 1. 레이어 이름보다 책임이 더 중요하다
+### Default recommendation
 
-파일이 `reader` 패키지에 있다고 해서 Reader가 되는 것이 아니다.
-
-다음 기준을 만족해야 한다.
-
-- `Job`은 흐름만 정의한다.
-- `Step`은 조립만 한다.
-- `Reader`는 읽기만 한다.
-- `Processor`는 변환과 필터만 한다.
-- `Writer`는 반영만 한다.
-
-이 기준이 무너지면 배치 재시작, 중복 실행, 장애 복구가 어려워진다.
-
-### 2. 배치는 도메인 단위로 묶는다
-
-배치 코드는 타입별 수평 분리보다 도메인별 수직 분리가 유지보수에 훨씬 유리하다.
-
-권장 구조:
+신규 프로젝트의 기본 권장 조합은 다음이다.
 
 ```text
-src/main/java/<base-package>/batch/
-  <domain>/
-    job/
-    step/
-    reader/
-    processor/
-    writer/
-    support/
-  <another-domain>/
-    job/
-    step/
-    reader/
-    processor/
-    writer/
-    support/
+Java: 21 LTS
+Spring Boot: latest stable 4.x line
+Spring Batch: latest stable 6.x line
+Build: Gradle 8.14+ or Gradle 9.x
+Test: JUnit Jupiter
 ```
 
-핵심은 한 도메인의 배치 흐름을 한 디렉터리 안에서 끝까지 추적할 수 있게 만드는 것이다.
+Spring Batch 6.x는 Spring Framework 7.x 기반이며, Batch 6 문서 기준으로 다음 변화가 중요하다.
 
-### 3. 공통 추상화는 실제 공통 기능이 생길 때만 만든다
+- batch infrastructure configuration improvements
+- new chunk-oriented processing model
+- new concurrency model
+- graceful shutdown support
+- JFR observability support
+- local chunking support
+- remote step support
+- lambda style configuration
+- XML namespace deprecation/pruning
 
-기능 없는 빈 추상 클래스는 유지하지 않는다.
+운영 안정성을 더 보수적으로 잡아야 하거나 Spring Boot 3.x 생태계에 묶인 프로젝트라면 다음 호환 트랙을 쓴다.
+
+```text
+Java: 21 LTS
+Spring Boot: latest stable 3.x line
+Spring Batch: latest stable 5.2.x line
+```
+
+프로젝트를 처음 만들 때는 반드시 `README.md` 또는 `docs/architecture.md`에 실제 선택한 트랙을 명시한다.
+
+---
+
+## Batch Architecture
+
+Spring Batch는 스케줄러가 아니다. Spring Batch는 job 실행, step 실행, 상태 저장, 재시작, 트랜잭션, retry/skip, 메타데이터를 담당한다.
+
+스케줄링과 batch execution은 분리한다.
+
+```text
+Scheduler / API / Message Trigger
+  -> JobLauncher or JobOperator
+  -> Job
+  -> Step
+  -> ItemReader
+  -> ItemProcessor
+  -> ItemWriter
+  -> JobRepository metadata
+  -> Metrics / Logs / Alerts
+```
+
+권장 원칙:
+
+- scheduler는 언제 실행할지만 결정한다.
+- launcher는 어떤 job을 어떤 parameter로 실행할지만 결정한다.
+- job은 step 흐름만 정의한다.
+- step은 reader / processor / writer 조립과 실행 정책만 정의한다.
+- reader는 읽기만 한다.
+- processor는 변환과 필터만 한다.
+- writer는 한 종류의 반영만 한다.
+
+---
+
+## Package Standard
+
+신규 프로젝트는 도메인 중심 수직 구조를 기본으로 한다.
+
+```text
+src/main/java/<base-package>/
+  batch/
+    config/
+      BatchInfrastructureConfig.java
+      BatchJobLauncherConfig.java
+      BatchObservabilityConfig.java
+    common/
+      listener/
+      parameter/
+      policy/
+      support/
+    <domain>/
+      job/
+      step/
+      reader/
+      processor/
+      writer/
+      model/
+      support/
+```
 
 예:
 
-- `BasicReader`
-- `BasicProcessor`
-- `BasicWriter`
-
-이런 타입 별칭은 추상화 비용만 만들고 설계 품질을 올리지 못한다.
-
-현재 스택에서는 다음이 기본이다.
-
-- `ItemReader<T>`
-- `ItemProcessor<I, O>`
-- `ItemWriter<T>`
-
-### 4. Java 17 문법을 적극적으로 쓴다
-
-구현 시 기본값으로 쓰는 문법:
-
-- `record`
-  - 검색 조건
-  - cursor 상태
-  - reader 입력 파라미터
-  - 외부 API 파싱 후 내부 전달 모델
-- `switch expression`
-  - 상태 분기
-- `Stream.toList()`
-  - 읽기 전용 컬렉션
-- text block
-  - 긴 SQL / JPQL / 메시지 템플릿
-- `Optional.ifPresentOrElse`
-  - null 분기 축소
-
----
-
-## 권장 패키지 구조
-
-아래 구조를 기본으로 한다.
-
 ```text
-batch/<domain>/
-  job/
-    DomainIngestJobConfig.java
-    DomainSendJobConfig.java
-    DomainArchiveJobConfig.java
-  step/
-    DomainIngestStepConfig.java
-    DomainSendStepConfig.java
-    DomainArchiveStepConfig.java
-  reader/
-    DomainSourceReader.java
-    DomainSendTargetReader.java
-    DomainArchiveCursorReader.java
-  processor/
-    DomainItemProcessor.java
-    DomainSendPayloadProcessor.java
-    DomainArchiveProcessor.java
-  writer/
-    DomainEntityWriter.java
-    DomainOutboxWriter.java
-    DomainArchiveWriter.java
-    DomainDeleteWriter.java
-  support/
-    DomainQueryService.java
-    DomainMessageRenderer.java
-    DomainArchiveWindow.java
+batch/
+  settlement/
+    job/
+      SettlementDailyJobConfig.java
+    step/
+      SettlementLoadStepConfig.java
+      SettlementSendStepConfig.java
+    reader/
+      SettlementTargetReader.java
+    processor/
+      SettlementPayloadProcessor.java
+    writer/
+      SettlementOutboxWriter.java
+      SettlementStatusWriter.java
+    model/
+      SettlementTarget.java
+      SettlementPayload.java
+    support/
+      SettlementQueryService.java
+      SettlementMessageRenderer.java
 ```
 
-여기서 `support`는 다음 같은 코드를 넣는 곳이다.
-
-- Reader / Processor / Writer 어디에도 직접 넣기 애매한 순수 비즈니스 로직
-- SQL 조립
-- 메시지 렌더링
-- 계산 규칙
-- 도메인 정책
+전역 `job/`, `step/`, `reader/`, `processor/`, `writer/` 폴더에 모든 도메인을 섞지 않는다.
+프로젝트가 커지면 한 job의 전체 흐름을 추적하기 어려워진다.
 
 ---
 
-## Job 최적 구현 방안
+## Naming Standard
 
-## Job의 역할
+### Job
 
-`Job`은 “어떤 순서로 어떤 step을 실행할지”만 정의한다.
+```text
+<Domain><UseCase>JobConfig
+```
 
-Job 파일에서 허용되는 책임:
+예:
+
+- `SettlementDailyJobConfig`
+- `NewsCollectJobConfig`
+- `OrderExpireJobConfig`
+
+Bean 이름은 운영자가 볼 수 있는 이름으로 만든다.
+
+```java
+public static final String JOB_NAME = "settlementDailyJob";
+```
+
+### Step
+
+```text
+<Domain><Action>StepConfig
+```
+
+예:
+
+- `SettlementLoadStepConfig`
+- `SettlementSendStepConfig`
+- `OrderExpireStepConfig`
+
+Step 이름은 job 안에서 실패 위치를 바로 알 수 있어야 한다.
+
+```java
+public static final String STEP_NAME = "settlementLoadStep";
+```
+
+### Reader / Processor / Writer
+
+```text
+<Domain><Purpose>Reader
+<Domain><Purpose>Processor
+<Domain><Purpose>Writer
+```
+
+예:
+
+- `SettlementTargetReader`
+- `SettlementPayloadProcessor`
+- `SettlementOutboxWriter`
+
+---
+
+## Job Standard
+
+Job은 흐름만 가진다.
+
+허용:
 
 - step 순서 정의
 - flow 분기
 - listener 연결
-- batch 이름 정의
+- restartable 여부 정의
+- job 이름 정의
 
-Job 파일에서 금지하는 책임:
+금지:
 
 - repository 호출
 - 외부 API 호출
-- 데이터 변환
-- 비즈니스 계산
+- entity 생성
 - 메시지 조립
+- business calculation
+- transaction 직접 처리
 
-## Job 파일 구성 원칙
-
-권장 파일명:
-
-- `DomainArchiveJobConfig`
-- `DomainSendJobConfig`
-- `DomainCleanupJobConfig`
-
-권장 코드 형태:
+Template:
 
 ```java
 @Configuration
-public class DomainArchiveJobConfig {
+public class SettlementDailyJobConfig {
 
-    public static final String JOB_NAME = "domainArchiveJob";
+    public static final String JOB_NAME = "settlementDailyJob";
 
     @Bean(name = JOB_NAME)
-    public Job domainArchiveJob(
+    public Job settlementDailyJob(
             JobRepository jobRepository,
-            @Qualifier(DomainArchiveStepConfig.SELECT_STEP) Step selectStep,
-            @Qualifier(DomainArchiveStepConfig.DELETE_STEP) Step deleteStep
+            @Qualifier(SettlementLoadStepConfig.STEP_NAME) Step loadStep,
+            @Qualifier(SettlementSendStepConfig.STEP_NAME) Step sendStep
     ) {
         return new JobBuilder(JOB_NAME, jobRepository)
-                .start(selectStep)
-                .next(deleteStep)
+                .start(loadStep)
+                .next(sendStep)
                 .build();
     }
 }
 ```
 
-## Job 설계 기준
+Job 분리 기준:
 
-### Job은 use case 기준으로 나눈다
-
-좋은 예:
-
-- 도메인 적재 job
-- 도메인 전송 job
-- 도메인 아카이브 job
-
-나쁜 예:
-
-- 적재 + 전송 + 정리를 한 job 안에 다 넣는 것
-
-### Job은 가능한 작게 유지한다
-
-한 job은 한 운영 목적만 가져야 한다.
-
-판단 기준:
-
-- 스케줄이 다르면 job도 나눈다.
-- 실패 복구 정책이 다르면 job도 나눈다.
-- 트랜잭션 성격이 다르면 job도 나눈다.
+- 스케줄이 다르면 job을 나눈다.
+- 재시작 기준이 다르면 job을 나눈다.
+- 실패 알림 기준이 다르면 job을 나눈다.
+- 트랜잭션 성격이 다르면 job을 나눈다.
+- 외부 시스템 의존성이 다르면 job을 나눈다.
 
 ---
 
-## Step 최적 구현 방안
+## Job Parameter Standard
 
-## Step의 역할
+Job parameter는 재실행과 중복 실행을 결정하는 핵심 계약이다.
 
-`Step`은 reader, processor, writer를 조립하고 실행 정책을 정한다.
+신규 프로젝트는 아래 표준 파라미터를 기본으로 둔다.
 
-Step 파일에서 허용되는 책임:
+```text
+required:
+  businessDate
+  requestId
+  triggeredBy
+
+optional:
+  dryRun
+  force
+  partitionKey
+  traceId
+
+identifying:
+  businessDate
+  jobMode
+
+non-identifying:
+  requestId
+  triggeredAt
+  traceId
+```
+
+원칙:
+
+- `businessDate`는 업무 기준일이다.
+- `requestId`는 호출 추적용이다.
+- `triggeredAt`은 매번 달라도 같은 업무 실행을 새 JobInstance로 만들면 안 된다.
+- 재시작해야 하는 job은 identifying parameter를 안정적으로 유지한다.
+- 강제 재실행이 필요한 경우 `force=true`만으로 처리하지 말고 별도 jobMode 또는 operator action을 기록한다.
+
+권장 model:
+
+```java
+public record BatchRunParameter(
+        LocalDate businessDate,
+        String requestId,
+        String triggeredBy,
+        boolean dryRun,
+        boolean force,
+        String traceId
+) {
+}
+```
+
+---
+
+## Step Standard
+
+Step은 reader / processor / writer를 조립하고 실행 정책을 정한다.
+
+허용:
 
 - chunk size 지정
 - transaction manager 지정
 - reader / processor / writer 연결
-- skip / retry / listener 설정
+- retry / skip / listener 설정
+- task executor or partition policy 연결
 
-Step 파일에서 금지하는 책임:
+금지:
 
-- 엔티티 생성
-- 외부 API 호출
-- 메시지 포맷팅
 - repository 직접 호출
+- 외부 API 호출
+- entity 생성
+- 메시지 포맷팅
+- business rule 구현
 
-## Step 파일 구성 원칙
-
-권장 파일명:
-
-- `DomainArchiveStepConfig`
-- `DomainSettlementStepConfig`
-
-권장 구조:
+Template:
 
 ```java
 @Configuration
-public class DomainArchiveStepConfig {
+public class SettlementLoadStepConfig {
 
-    public static final String SELECT_STEP = "domainArchiveSelectStep";
+    public static final String STEP_NAME = "settlementLoadStep";
+    private static final int CHUNK_SIZE = 500;
 
-    @Bean(name = SELECT_STEP)
+    @Bean(name = STEP_NAME)
     @JobScope
-    public Step domainArchiveSelectStep(
+    public Step settlementLoadStep(
             JobRepository jobRepository,
-            @Qualifier("crawlingTransactionManager") PlatformTransactionManager txManager,
-            @Qualifier(DomainArchiveCursorReader.BEAN_NAME) ItemReader<SourceEntity> reader,
-            @Qualifier(DomainArchiveProcessor.BEAN_NAME) ItemProcessor<SourceEntity, ArchiveEntity> processor,
-            @Qualifier(DomainArchiveWriter.BEAN_NAME) ItemWriter<ArchiveEntity> writer
+            @Qualifier("batchTransactionManager") PlatformTransactionManager txManager,
+            @Qualifier(SettlementTargetReader.BEAN_NAME) ItemReader<SettlementTarget> reader,
+            @Qualifier(SettlementPayloadProcessor.BEAN_NAME) ItemProcessor<SettlementTarget, SettlementPayload> processor,
+            @Qualifier(SettlementOutboxWriter.BEAN_NAME) ItemWriter<SettlementPayload> writer
     ) {
-        return new StepBuilder(SELECT_STEP, jobRepository)
-                .<SourceEntity, ArchiveEntity>chunk(500, txManager)
+        return new StepBuilder(STEP_NAME, jobRepository)
+                .<SettlementTarget, SettlementPayload>chunk(CHUNK_SIZE, txManager)
                 .reader(reader)
                 .processor(processor)
                 .writer(writer)
+                .faultTolerant()
+                .retry(TransientDataAccessException.class)
+                .retryLimit(3)
+                .skip(ValidationException.class)
+                .skipLimit(100)
                 .build();
     }
 }
 ```
 
-## Step 설계 기준
+Step 설계 기준:
 
-### chunk step과 tasklet step을 구분한다
-
-chunk step을 쓰는 경우:
-
-- 여러 건 읽고 가공하고 저장
-- cursor 기반 반복 처리
-- skip / retry가 중요
-
-tasklet step을 쓰는 경우:
-
-- 단건 제어 작업
-- bulk SQL 한 번 실행
-- 파일 이동
-- 잠금 획득 / 해제
-
-### chunk size는 도메인별로 상수화한다
-
-권장:
-
-- `NEWS_ARCHIVE_CHUNK_SIZE`
-- `HOTDEAL_SEND_CHUNK_SIZE`
-
-피해야 할 것:
-
-- 모든 step에 같은 숫자 복붙
-
-### 실패 정책은 주석이 아니라 설정으로 남긴다
-
-나쁜 예:
-
-```java
-// .faultTolerant()
-// .skip(...)
-```
-
-좋은 예:
-
-```java
-.faultTolerant()
-.retry(HttpServerErrorException.class)
-.retryLimit(3)
-.skip(IllegalArgumentException.class)
-.skipLimit(10)
-```
-
-정책이 없다면 주석도 남기지 않는다.
+- chunk step과 tasklet step을 명확히 구분한다.
+- 대량 데이터 처리는 chunk step을 기본으로 한다.
+- 단발성 command, cleanup, lock acquisition은 tasklet step을 허용한다.
+- chunk size는 상수화하고 근거를 남긴다.
+- retry/skip은 주석이 아니라 설정으로 표현한다.
+- listener는 logging, metrics, audit 용도로 제한한다.
 
 ---
 
-## Reader 최적 구현 방안
+## Reader Standard
 
-## Reader의 역할
+Reader는 읽기만 한다.
 
-Reader는 데이터를 읽기만 한다.
-
-허용되는 책임:
+허용:
 
 - DB 조회
-- 외부 API 조회
 - 파일 읽기
-- cursor 계산
-- 파라미터 해석
+- queue/topic에서 수신
+- 이미 스냅샷된 외부 데이터 읽기
 
-금지되는 책임:
+금지:
 
-- Mattermost 전송
-- DB 저장
-- 상태 갱신
-- 삭제
-- 비즈니스 결과 확정
+- update/delete/insert
+- 외부 API 호출 후 상태 변경
+- 메시지 전송
+- 비즈니스 계산
+- 중복 처리 완료 표시
 
-Reader는 최대한 side effect가 없어야 한다.
+Reader 선택 기준:
 
-## Reader 구현 방식
+```text
+small in-memory data:
+  ListItemReader
 
-### 1. 데이터가 작을 때만 `ListItemReader`
+flat file:
+  FlatFileItemReader
 
-적합한 경우:
+relational database, moderate size:
+  JdbcPagingItemReader or JpaPagingItemReader with stable sort
 
-- 최대 수십~수백 건
-- 한 번에 메모리에 올려도 부담이 없음
+relational database, large size:
+  keyset/cursor reader preferred
 
-부적합한 경우:
-
-- 누적 데이터
-- 삭제 대상
-- 1만 건 이상 가능성
-- 페이지 이동이 필요한 경우
-
-### 2. 대량 데이터는 cursor 또는 안정 paging
-
-현재 스택에서 가장 권장하는 방식:
-
-- `JdbcClient` 또는 `JdbcTemplate` 기반 keyset reader
-- `id > :lastId order by id asc limit :size`
-
-권장 예:
-
-```sql
-select id, title, content, pub_date
-from old_news
-where id > :lastId
-  and pub_date >= :from
-order by id asc
-limit :size
+external API:
+  fetch snapshot first, then read snapshot table/file
 ```
 
-### 3. `JpaPagingItemReader`를 쓸 때 규칙
+대량 DB reader 규칙:
 
-- 반드시 안정 정렬 사용
-- 고유 key 포함
-- 내부 page 상태를 해킹하지 않음
+- 안정 정렬이 없는 paging 금지
+- offset paging은 데이터 변경이 없는 작은 범위에서만 허용
+- 대량 테이블은 keyset 또는 cursor 우선
+- reader query는 처리 대상만 읽어야 한다.
+- 재시작 가능 reader는 `ItemStream` 상태 저장을 검토한다.
 
-좋은 예:
-
-```sql
-select e
-from SourceEntity e
-where e.pubDate < :threshold
-order by e.id asc
-```
-
-나쁜 예:
-
-- 정렬 없음
-- 계산식만 있는 정렬
-- `getPage()` 오버라이드로 0 고정
-
-### 4. 외부 API Reader는 파싱과 읽기를 분리
-
-권장 구조:
-
-- Reader: 호출과 page 순회
-- Support: 응답 파싱
-- Processor: DTO -> Entity 변환
-
-즉 Reader에서 메시지 알림이나 repository 저장까지 하지 않는다.
-
-## Reader 파일 구성 예시
+권장 패턴:
 
 ```java
-@Configuration
-public class DomainArchiveCursorReader {
+@Component(SettlementTargetReader.BEAN_NAME)
+@StepScope
+public class SettlementTargetReader implements ItemReader<SettlementTarget> {
 
-    public static final String BEAN_NAME = "domainArchiveCursorReader";
+    public static final String BEAN_NAME = "settlementTargetReader";
 
-    @Bean(name = BEAN_NAME)
-    @StepScope
-    public ItemReader<SourceEntity> reader(
-            DomainQueryService queryService
-    ) {
-        return new ItemReader<>() {
-            private long lastId = 0L;
-            private Iterator<SourceEntity> current = List.<SourceEntity>of().iterator();
-
-            @Override
-            public SourceEntity read() {
-                if (current.hasNext()) {
-                    SourceEntity item = current.next();
-                    lastId = item.getId();
-                    return item;
-                }
-
-                List<SourceEntity> next = queryService.findArchiveTargets(lastId, 500);
-                if (next.isEmpty()) {
-                    return null;
-                }
-
-                current = next.iterator();
-                SourceEntity item = current.next();
-                lastId = item.getId();
-                return item;
-            }
-        };
+    @Override
+    public SettlementTarget read() {
+        // Read only. No writes, no external side effects.
+        return null;
     }
 }
 ```
 
 ---
 
-## Processor 최적 구현 방안
+## Processor Standard
 
-## Processor의 역할
-
-Processor는 읽은 값을 가공하고, 다음 레이어가 쓰기 좋은 형태로 만든다.
-
-허용되는 책임:
-
-- DTO -> Entity 변환
-- 필드 정규화
-- 파생 값 계산
-- 조건 불충족 시 `null` 반환으로 필터링
-
-금지되는 책임:
-
-- repository save
-- delete
-- 외부 메시지 전송
-- 트랜잭션 경계 제어
-
-## Processor 구현 기준
-
-### 1. Processor는 최대한 순수 함수처럼 작성
-
-입력 하나가 들어오면 결과 하나가 나오는 형태가 가장 좋다.
-
-좋은 예:
-
-- `SourceItem -> DomainEntity`
-- `DomainEntity -> DomainSendPayload`
-- `InputEntity -> ExecutableEntity`
-
-### 2. 도메인 계산은 support/service로 분리
-
-Processor 안에 분기와 계산이 길어지면 support로 뺀다.
-
-권장 구조:
-
-- `DomainExecutableProcessor`
-- `DomainSettlementPolicy`
-
-Processor는 orchestration만 하고 계산식은 policy/service가 담당한다.
-
-### 3. snapshot이 필요한 값은 Step 시작 전에 명시적으로 주입
-
-예를 들어 주문 정산 기준 가격처럼 “이 step 동안 동일해야 하는 값”은 Processor 내부에서 임의로 다시 읽지 않는다.
-
-권장 방식:
-
-- StepScope bean 생성 시점에 snapshot 값을 생성
-- support record에 담아 주입
-
-예:
-
-```java
-public record SettlementSnapshot(int basePrice, LocalDateTime baseTime) {
-}
-```
-
-### 4. 단순 매핑은 람다 또는 메서드 참조 사용 가능
-
-불필요한 익명 클래스 남발은 줄인다.
-
-예:
-
-```java
-ItemProcessor<SourceEntity, Long> processor = SourceEntity::getId;
-```
-
-단, 도메인 이름이 중요하면 별도 named bean이 더 낫다.
-
----
-
-## Writer 최적 구현 방안
-
-## Writer의 역할
-
-Writer는 실제 side effect를 수행한다.
-
-허용되는 책임:
-
-- insert
-- update
-- delete
-- 외부 시스템 전송
-
-Writer는 side effect를 갖는 대신, 한 writer가 한 종류의 결과만 책임져야 한다.
-
-## Writer 설계 기준
-
-### 1. DB writer와 외부 전송 writer를 분리한다
-
-좋은 구조:
-
-- `DomainEntityWriter`
-- `DomainOutboxWriter`
-- `ExternalMessageWriter`
-
-나쁜 구조:
-
-- Mattermost 전송 후 DB 상태 갱신까지 한 writer가 같이 수행
-
-외부 전송은 롤백되지 않으므로 DB 갱신과 함께 묶으면 중복 발송 위험이 생긴다.
-
-### 2. CompositeItemWriter는 같은 성격의 작업만 묶는다
+Processor는 변환과 필터만 한다.
 
 허용:
 
-- archive insert + archive audit insert
-- local table update + local table update
+- validation
+- filtering with `null`
+- DTO -> command 변환
+- entity -> payload 변환
+- 순수 계산
 
-주의:
+금지:
 
-- 외부 전송 + DB 상태 갱신
-- delete + 네트워크 호출
+- DB 저장
+- 외부 API 호출
+- 메시지 전송
+- 상태 변경
+- 시간/랜덤값을 직접 생성해서 결과를 흔드는 코드
 
-이 조합은 되도록 step을 나누는 쪽이 낫다.
+원칙:
 
-### 3. 대량 삭제는 row-by-row보다 bulk를 우선 검토
+- 가능하면 순수 함수처럼 작성한다.
+- 복잡한 정책은 `support` 패키지로 뺀다.
+- `null` 반환 필터는 의도가 이름으로 드러나야 한다.
+- validation 실패를 skip할지 fail할지 step policy와 맞춘다.
 
-나쁜 예:
+Template:
 
 ```java
-for (Long id : chunk) {
-    repository.deleteById(id);
+@Component(SettlementPayloadProcessor.BEAN_NAME)
+public class SettlementPayloadProcessor implements ItemProcessor<SettlementTarget, SettlementPayload> {
+
+    public static final String BEAN_NAME = "settlementPayloadProcessor";
+
+    @Override
+    public SettlementPayload process(SettlementTarget item) {
+        if (!item.isProcessable()) {
+            return null;
+        }
+        return SettlementPayload.from(item);
+    }
 }
 ```
 
-좋은 예:
-
-- `deleteAllByIdInBatch`
-- native bulk delete
-- tasklet 한 번으로 delete SQL 실행
-
-### 4. 아카이브는 insert와 delete를 분리한다
-
-권장 순서:
-
-1. archive insert
-2. 검증 가능 상태 저장
-3. source delete
-
-한 writer에서 “복사 후 바로 삭제”를 모두 처리하는 것보다 두 단계가 더 안전하다.
-
-### 5. 메시지 전송은 outbox가 최선
-
-현재 구조에서 가장 안전한 구현은 다음이다.
-
-1. 전송 대상 payload를 outbox 테이블에 저장
-2. 별도 step이 outbox pending을 읽어 외부 전송
-3. 성공 시 outbox status를 sent로 변경
-
-작은 시스템이라도 이 구조를 기본 목표로 본다.
-
 ---
 
-## 레이어별 최적 파일 구성
+## Writer Standard
 
-아래는 `<source_table> -> <archive_table>` 아카이브 배치의 최적 구조 예시다.
+Writer는 한 종류의 반영만 한다.
+
+허용:
+
+- DB insert/update/delete
+- outbox insert
+- file write
+- message publish
+- external API call
+
+금지:
+
+- 한 writer에서 외부 전송과 DB 상태 변경을 동시에 수행
+- 한 writer에서 insert 후 바로 delete까지 수행
+- retry 가능하지 않은 외부 호출을 멱등성 없이 수행
+- item별 개별 commit 흉내
+
+Writer 분리 기준:
 
 ```text
-batch/<domain>/
-  job/
-    DomainArchiveJobConfig.java
-  step/
-    DomainArchiveInsertStepConfig.java
-    DomainArchiveDeleteStepConfig.java
-  reader/
-    DomainArchiveCursorReader.java
-    ArchivedDomainIdReader.java
-  processor/
-    DomainArchiveProcessor.java
-  writer/
-    ArchiveEntityWriter.java
-    SourceEntityDeleteWriter.java
-  support/
-    DomainArchiveWindow.java
-    DomainArchiveQueryService.java
+DB 저장:
+  EntityWriter
+
+외부 전송:
+  SenderWriter
+
+상태 변경:
+  StatusWriter
+
+삭제:
+  DeleteWriter
 ```
 
-### 레이어 흐름
+외부 I/O가 있는 경우 권장 구조:
 
-#### insert step
+```text
+Step 1: target read -> payload process -> outbox write
+Step 2: outbox read -> external send writer
+Step 3: sent outbox read -> status update writer
+```
 
-- Reader: 아카이브 대상 source entity를 cursor로 읽음
-- Processor: `SourceEntity -> ArchiveEntity`
-- Writer: archive insert
+이 구조가 단순 writer 하나보다 긴 이유:
 
-#### delete step
+- 전송 실패 시 재시작 지점이 명확하다.
+- 중복 전송 방지 키를 둘 수 있다.
+- DB 상태 변경과 외부 side effect를 분리할 수 있다.
 
-- Reader: 아카이브 완료된 source id 읽음
-- Writer: source delete
+Template:
 
-이 구조가 좋은 이유:
+```java
+@Component(SettlementOutboxWriter.BEAN_NAME)
+public class SettlementOutboxWriter implements ItemWriter<SettlementPayload> {
 
-- Reader는 읽기만 함
-- Processor는 변환만 함
-- Writer는 한 종류의 side effect만 수행
-- 재시작 시 어느 단계에서 실패했는지 명확함
+    public static final String BEAN_NAME = "settlementOutboxWriter";
 
----
-
-## 구현 시 상세 규칙
-
-### Job
-
-- 한 job은 한 운영 목적만 가진다.
-- Bean 이름은 의미 있게 짓는다.
-- step 이름도 목적이 드러나야 한다.
-
-### Step
-
-- chunk size는 상수화한다.
-- `@JobScope`는 step bean에만 사용한다.
-- retry / skip은 주석이 아니라 설정으로 남긴다.
-
-### Reader
-
-- side effect 금지
-- 안정 정렬 필수
-- 대량 데이터는 keyset 우선
-- `ListItemReader`는 소량 데이터만
-
-### Processor
-
-- 순수 함수처럼 작성
-- 길어진 계산은 support로 이동
-- `null` 필터링은 의도 명확히
-
-### Writer
-
-- 한 writer는 한 종류의 결과만 반영
-- 외부 I/O와 DB 갱신 분리
-- 대량 delete/update는 batch/bulk 검토
+    @Override
+    public void write(Chunk<? extends SettlementPayload> chunk) {
+        // One side effect only: persist outbox rows.
+    }
+}
+```
 
 ---
 
-## 현재 구조를 이 기준으로 바꿀 때 우선순위
+## Database Architecture Standard
 
-### 1순위
+배치 프로젝트는 처음부터 DB 역할을 분리해서 설계한다.
+Spring Batch metadata table만 있으면 배치 DB 설계가 끝난 것이 아니다.
 
-- Reader의 side effect 제거
-- `DelJpaPagingItemReader` 제거
-- 안정 정렬 없는 paging 제거
+권장 DB 영역:
 
-### 2순위
+```text
+batch metadata DB
+  Spring Batch JobRepository tables
 
-- 도메인 중심 패키지로 재배치
-- `BasicReader` / `BasicProcessor` / `BasicWriter` 제거
-- 외부 전송 writer와 DB writer 분리
+business DB
+  실제 처리 대상 도메인 테이블
 
-### 3순위
+staging / snapshot DB
+  외부 API, 파일, 메시지 데이터를 고정 저장하는 임시/스냅샷 테이블
 
-- outbox 패턴 도입
-- bulk delete / cursor reader 도입
-- support 패키지에 정책 / 쿼리 / 렌더러 분리
+outbox DB
+  외부 전송, 알림, webhook, message publish 대기 테이블
+
+audit DB
+  실행 요청, operator, requestId, traceId, 실패 사유 기록
+
+lock DB
+  중복 실행 방지, scheduler lock, partition lock
+```
+
+작은 프로젝트는 물리 DB를 하나로 시작해도 된다.
+하지만 schema 또는 table prefix로 역할은 반드시 구분한다.
+
+### Batch Metadata Tables
+
+Spring Batch JDBC JobRepository를 쓰는 프로젝트는 초기 schema에 다음 테이블을 포함한다.
+
+```text
+BATCH_JOB_INSTANCE
+BATCH_JOB_EXECUTION
+BATCH_JOB_EXECUTION_PARAMS
+BATCH_STEP_EXECUTION
+BATCH_STEP_EXECUTION_CONTEXT
+BATCH_JOB_EXECUTION_CONTEXT
+BATCH_STEP_EXECUTION_SEQ
+BATCH_JOB_EXECUTION_SEQ
+BATCH_JOB_SEQ
+```
+
+역할:
+
+- `BATCH_JOB_INSTANCE`
+  - job 이름과 identifying JobParameters로 결정되는 논리적 실행 단위
+  - `JOB_NAME + JOB_KEY` unique constraint가 필요하다.
+- `BATCH_JOB_EXECUTION`
+  - 실제 실행 시도 기록
+  - status, start/end time, exit code, exit message를 저장한다.
+- `BATCH_JOB_EXECUTION_PARAMS`
+  - 실행 parameter 저장
+  - identifying 여부가 재시작/중복 실행 판단에 중요하다.
+- `BATCH_STEP_EXECUTION`
+  - step 실행 이력
+  - read/write/filter/skip/rollback count를 저장한다.
+- `BATCH_STEP_EXECUTION_CONTEXT`
+  - step 재시작 상태 저장
+  - reader cursor, paging state, custom execution state가 들어갈 수 있다.
+- `BATCH_JOB_EXECUTION_CONTEXT`
+  - job level execution context 저장
+- `BATCH_*_SEQ`
+  - MySQL 등 sequence가 없는 DB에서 id 생성을 위한 sequence table
+
+초기 SQL 파일은 다음 기준으로 관리한다.
+
+```text
+src/main/resources/db/schema/batch-metadata.sql
+src/main/resources/db/schema/batch-domain.sql
+src/main/resources/db/schema/batch-outbox.sql
+src/main/resources/db/schema/batch-audit.sql
+```
+
+`CREATE TABLE`과 운영 삭제 SQL을 같은 파일에 섞지 않는다.
+metadata cleanup은 별도 파일이나 운영 job으로 분리한다.
+
+```text
+src/main/resources/db/maintenance/batch-metadata-retention.sql
+```
+
+### Business Tables
+
+business table은 배치가 읽고 처리하는 실제 도메인 데이터다.
+
+기준:
+
+- reader query가 사용하는 where 조건에 index를 둔다.
+- 상태 전이 컬럼을 명확히 둔다.
+- 처리 대상 선점이 필요하면 lock owner, locked at, status를 둔다.
+- 대량 update/delete는 단건 JPA save loop보다 bulk operation을 우선 검토한다.
+
+예:
+
+```text
+status
+requested_at
+processed_at
+locked_by
+locked_at
+retry_count
+last_error_code
+last_error_message
+```
+
+### Staging / Snapshot Tables
+
+외부 API, 파일, 크롤링 데이터는 바로 최종 테이블에 반영하지 않는다.
+먼저 snapshot으로 고정하고, 배치는 snapshot을 읽는다.
+
+장점:
+
+- 같은 입력으로 재실행 가능
+- 외부 API 결과 변동과 배치 재시작 분리
+- 장애 분석 시 원본 입력 확인 가능
+
+권장 컬럼:
+
+```text
+id
+source_type
+source_key
+business_date
+payload
+payload_hash
+fetched_at
+created_at
+```
+
+unique key:
+
+```text
+unique(source_type, source_key, business_date)
+```
+
+### Outbox Tables
+
+외부 전송이 있는 배치는 outbox table을 기본으로 검토한다.
+
+권장 컬럼:
+
+```text
+id
+event_type
+idempotency_key
+aggregate_type
+aggregate_id
+business_date
+payload
+status
+attempt_count
+next_retry_at
+sent_at
+last_error_code
+last_error_message
+created_at
+updated_at
+```
+
+권장 status:
+
+```text
+READY
+SENDING
+SENT
+FAILED
+DEAD
+```
+
+unique key:
+
+```text
+unique(idempotency_key)
+```
+
+outbox writer는 outbox row 생성만 담당한다.
+외부 전송 writer는 outbox를 읽어 전송만 담당한다.
+전송 성공 후 상태 변경은 별도 writer 또는 별도 step에서 수행한다.
+
+### Audit Tables
+
+batch metadata는 Spring Batch 내부 실행 상태를 잘 보여준다.
+하지만 운영자가 요청 단위로 추적하려면 별도 audit table이 필요할 수 있다.
+
+권장 컬럼:
+
+```text
+id
+request_id
+trace_id
+job_name
+job_execution_id
+business_date
+triggered_by
+trigger_type
+status
+requested_at
+started_at
+ended_at
+failure_code
+failure_message
+```
+
+### Lock Tables
+
+중복 실행을 막아야 하는 job은 lock 전략을 명시한다.
+
+선택지:
+
+- DB unique constraint
+- scheduler lock table
+- business table status 선점
+- distributed lock
+
+권장 lock 컬럼:
+
+```text
+lock_name
+lock_key
+locked_by
+locked_until
+created_at
+updated_at
+```
+
+unique key:
+
+```text
+unique(lock_name, lock_key)
+```
+
+### Retention Policy
+
+metadata와 domain 이력은 무한 보관하지 않는다.
+
+문서화할 항목:
+
+- batch metadata 보관 기간
+- outbox `SENT` 보관 기간
+- outbox `FAILED/DEAD` 보관 기간
+- staging payload 보관 기간
+- audit 보관 기간
+- 삭제 job 이름과 실행 주기
+
+주의:
+
+- 실행 중인 job metadata를 삭제하면 안 된다.
+- `BATCH_JOB_INSTANCE`는 관련 `BATCH_JOB_EXECUTION` 정리 후 orphan만 삭제한다.
+- cleanup SQL은 운영 기준일을 하드코딩하지 않는다.
 
 ---
 
-## 최종 기준
+## Transaction Policy
 
-배치 프로젝트에서 가장 좋은 구현은 다음 조건을 만족하는 구조다.
+기본 원칙:
 
-- Job은 흐름만 가진다.
-- Step은 조립만 가진다.
-- Reader는 읽기만 한다.
-- Processor는 변환과 필터만 한다.
-- Writer는 한 종류의 반영만 한다.
-- 외부 전송과 DB 상태 갱신은 분리한다.
-- 대량 삭제와 이관은 paging 해킹 대신 cursor 또는 bulk로 처리한다.
-- 도메인별로 파일을 모아 탐색성과 변경 용이성을 높인다.
+- chunk 단위 transaction을 기본으로 한다.
+- writer side effect는 transaction 경계를 기준으로 설계한다.
+- 외부 API 호출은 DB transaction 안에서 오래 붙잡지 않는다.
+- 대량 update/delete는 bulk operation 또는 별도 tasklet을 검토한다.
 
-이 문서의 핵심은 단순하다.
+DB + 외부 API가 섞일 때:
 
-`job / step / reader / processor / writer` 구조를 유지하되,
-각 레이어가 자기 역할만 하게 만드는 것이 배치 프로젝트에서의 최적 구현 방식이다.
+- DB transaction 안에서 외부 API를 호출하지 않는 구조가 우선이다.
+- 필요한 경우 outbox pattern을 사용한다.
+- 외부 API 호출 결과를 DB에 반영해야 하면 별도 step으로 분리한다.
+
+---
+
+## Retry / Skip / Fail Policy
+
+Retry 대상:
+
+- transient network timeout
+- HTTP 429, 502, 503, 504
+- database deadlock
+- temporary connection failure
+
+Skip 대상:
+
+- 단일 row validation error
+- 이미 처리된 duplicate item
+- 복구 불가능하지만 전체 job을 실패시킬 필요가 없는 item-level 오류
+
+Fail 대상:
+
+- 필수 job parameter 누락
+- schema mismatch
+- 인증 실패
+- 권한 실패
+- writer의 멱등성 키 누락
+- reader query 자체 오류
+
+표준:
+
+```text
+retryLimit:
+  default 3
+
+skipLimit:
+  default 0
+  business-approved item validation only
+
+backoff:
+  external API에는 exponential backoff 권장
+```
+
+모든 skip은 로그와 metric으로 남긴다.
+skip count가 운영 기준을 넘으면 job은 성공으로 끝나도 alert를 보낸다.
+
+---
+
+## Restart Policy
+
+재시작 가능 job은 처음부터 재시작 기준을 설계한다.
+
+필수 기준:
+
+- identifying JobParameters가 안정적이어야 한다.
+- reader가 재시작 위치를 복구할 수 있어야 한다.
+- writer가 같은 chunk 재실행에 안전해야 한다.
+- 외부 전송은 idempotency key를 가져야 한다.
+
+재시작 불가능 job은 명시한다.
+
+```java
+return new JobBuilder(JOB_NAME, jobRepository)
+        .preventRestart()
+        .start(step)
+        .build();
+```
+
+단, `preventRestart()`는 편의로 쓰지 않는다. 복구 전략이 명확하지 않은 위험한 job임을 문서화해야 한다.
+
+---
+
+## Idempotency Policy
+
+배치 writer는 실패 후 같은 chunk를 다시 실행할 수 있다는 전제로 만든다.
+
+필수 규칙:
+
+- 업무 키를 정한다.
+- outbox/event/message에는 idempotency key를 저장한다.
+- 외부 전송 API가 idempotency key를 지원하면 반드시 사용한다.
+- 지원하지 않으면 sent table 또는 unique constraint로 중복을 막는다.
+
+예:
+
+```text
+idempotencyKey = jobName + ":" + businessDate + ":" + domainId + ":" + action
+```
+
+DB 저장은 unique constraint로 방어한다.
+
+```text
+unique(job_name, business_date, domain_id, action)
+```
+
+---
+
+## Scaling Policy
+
+처음부터 병렬화하지 않는다.
+
+확장 순서:
+
+```text
+1. single-thread chunk step
+2. chunk size tuning
+3. query/index tuning
+4. multi-threaded step
+5. partitioning
+6. local chunking
+7. remote step or remote chunking
+```
+
+원칙:
+
+- 측정 전 병렬화 금지
+- reader/writer thread-safety 확인 전 multi-threaded step 금지
+- partition key는 겹치지 않아야 한다.
+- partition별 처리량과 실패율을 metric으로 분리한다.
+- remote processing은 운영 복잡도를 감당할 수 있을 때만 도입한다.
+
+Java 21 virtual thread는 I/O-bound 작업에 유리할 수 있다.
+단, DB connection pool, 외부 API rate limit, reader/writer thread-safety가 먼저 검증되어야 한다.
+
+---
+
+## Observability Standard
+
+모든 job 실행은 추적 가능해야 한다.
+
+로그 필수 필드:
+
+```text
+jobName
+jobExecutionId
+jobInstanceId
+stepName
+stepExecutionId
+businessDate
+requestId
+traceId
+readCount
+filterCount
+processSkipCount
+writeCount
+writeSkipCount
+rollbackCount
+exitStatus
+failureException
+```
+
+Metric 필수:
+
+- job duration
+- step duration
+- read count
+- write count
+- skip count
+- retry count
+- failure count
+- external API latency
+- external API error count
+
+Alert 기준:
+
+- job failed
+- job running too long
+- skip count threshold exceeded
+- retry count threshold exceeded
+- no execution in expected schedule window
+- outbox backlog threshold exceeded
+
+Batch 6.x 사용 시 JFR observability 도입을 검토한다.
+
+---
+
+## Testing Standard
+
+테스트는 레이어별로 나눈다.
+
+### Unit test
+
+- processor pure transformation
+- parameter validation
+- idempotency key generation
+- message rendering
+- retry/skip classifier
+
+### Slice test
+
+- reader query
+- writer DB 반영
+- repository constraint
+
+### Batch test
+
+- job launch with parameters
+- restart scenario
+- failed step recovery
+- skip/retry behavior
+- duplicate execution prevention
+
+권장:
+
+```text
+spring-batch-test
+JUnit Jupiter
+Testcontainers for database integration
+```
+
+테스트 데이터는 다음 케이스를 포함한다.
+
+- 정상 데이터
+- 중복 데이터
+- validation 실패 데이터
+- reader 중간 실패
+- writer 중간 실패
+- 외부 API timeout
+- 재시작 시 같은 chunk 재처리
+
+---
+
+## Configuration Standard
+
+Spring Boot를 쓰는 경우 자동 구성을 우선한다.
+직접 infrastructure bean을 만드는 것은 다음 경우로 제한한다.
+
+- batch metadata datasource가 business datasource와 다르다.
+- transaction manager를 명확히 분리해야 한다.
+- JobRepository isolation level, table prefix, serializer를 조정해야 한다.
+- multi-tenant batch metadata가 필요하다.
+
+Batch 6.x에서는 JDBC/Mongo repository infrastructure 구성이 더 명확해졌다.
+JDBC JobRepository를 명시해야 하는 프로젝트는 dedicated batch datasource와 transaction manager를 문서화한다.
+
+---
+
+## Implementation Checklist
+
+새 job을 추가할 때 반드시 확인한다.
+
+- [ ] job name이 운영 목적을 드러낸다.
+- [ ] identifying JobParameters가 명확하다.
+- [ ] step이 하나의 실행 단계를 나타낸다.
+- [ ] reader에 side effect가 없다.
+- [ ] processor가 DB/API를 호출하지 않는다.
+- [ ] writer가 한 종류의 side effect만 가진다.
+- [ ] batch metadata schema가 준비되어 있다.
+- [ ] business/staging/outbox/audit/lock table 필요 여부를 판단했다.
+- [ ] 외부 전송이 있으면 outbox table과 idempotency unique key가 있다.
+- [ ] metadata cleanup과 retention 정책이 있다.
+- [ ] retry 대상과 fail 대상이 분리되어 있다.
+- [ ] skip 허용 사유가 문서화되어 있다.
+- [ ] writer가 재실행에 안전하다.
+- [ ] 외부 전송은 idempotency key를 가진다.
+- [ ] job/step metric과 log가 남는다.
+- [ ] 실패 후 재시작 테스트가 있다.
+
+---
+
+## Anti-patterns
+
+금지한다.
+
+- `BasicReader`, `BasicProcessor`, `BasicWriter` 같은 기능 없는 타입 별칭
+- reader에서 DB update
+- processor에서 API 호출
+- writer 하나에서 외부 전송과 DB 상태 변경을 동시에 처리
+- 안정 정렬 없는 paging reader
+- job parameter에 매번 현재 시각만 넣어서 재시작을 불가능하게 만드는 방식
+- skip을 무제한으로 열어두는 방식
+- retry를 모든 exception에 거는 방식
+- 운영자가 볼 수 없는 job/step 이름
+- 실패 알림 없이 로그만 남기는 방식
+- 테스트 없이 batch metadata table만 보고 수동 복구하는 방식
+
+---
+
+## Minimal Greenfield Template
+
+```text
+batch/
+  config/
+    BatchObservabilityConfig.java
+  common/
+    listener/
+      BatchLoggingListener.java
+    parameter/
+      BatchRunParameter.java
+    policy/
+      BatchRetryPolicy.java
+  sample/
+    job/
+      SampleImportJobConfig.java
+    step/
+      SampleImportStepConfig.java
+    reader/
+      SampleTargetReader.java
+    processor/
+      SampleTargetProcessor.java
+    writer/
+      SampleTargetWriter.java
+    model/
+      SampleTarget.java
+      SampleResult.java
+    support/
+      SampleQueryService.java
+```
+
+최소 job은 다음 순서로 만든다.
+
+1. job parameter contract 작성
+2. output side effect 정의
+3. writer idempotency 설계
+4. reader query 설계
+5. processor transformation 작성
+6. step 조립
+7. job flow 작성
+8. restart test 작성
+9. observability 연결
+
+---
+
+## Final Rule
+
+좋은 배치 구조는 폴더 이름으로 결정되지 않는다.
+
+좋은 배치 구조는 다음 질문에 답할 수 있어야 한다.
+
+- 이 job은 같은 parameter로 다시 실행하면 어떻게 되는가?
+- 실패한 step은 어디서부터 재시작되는가?
+- 같은 item이 두 번 write되면 어떻게 막는가?
+- 외부 전송은 중복 호출되어도 안전한가?
+- 운영자는 어느 jobExecutionId에서 무엇이 실패했는지 알 수 있는가?
+- skip과 retry는 왜 허용되었는가?
+- 처리량이 부족할 때 어떤 순서로 확장할 것인가?
+
+이 질문에 답하지 못하는 배치는 `job / step / reader / processor / writer` 폴더가 있어도 운영 가능한 배치가 아니다.
+
+---
+
+## References
+
+- Spring Batch Reference - The Domain Language of Batch: https://docs.spring.io/spring-batch/reference/domain.html
+- Spring Batch Reference - What's new in Spring Batch 6: https://docs.spring.io/spring-batch/reference/whatsnew.html
+- Spring Batch Reference - Scaling and Parallel Processing: https://docs.spring.io/spring-batch/reference/scalability.html
+- Spring Batch Reference - Item Reader and Writer Implementations: https://docs.spring.io/spring-batch/reference/readers-and-writers/item-reader-writer-implementations.html
+- Spring Batch Reference - Configuring a JobRepository: https://docs.spring.io/spring-batch/reference/job/configuring-repository.html
+- Spring Batch Reference - Unit Testing: https://docs.spring.io/spring-batch/reference/testing.html
+- Spring Boot System Requirements: https://docs.spring.io/spring-boot/system-requirements.html
